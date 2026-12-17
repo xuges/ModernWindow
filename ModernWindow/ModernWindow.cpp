@@ -7,6 +7,8 @@
 
 #pragma comment(lib, "dwmapi.lib")
 
+#include <cstdlib>
+#include <initializer_list>
 #include <string>
 
 using namespace std;
@@ -46,7 +48,10 @@ public:
             SetWindowLongPtr(hwnd_, GWLP_USERDATA, (LONG_PTR)this); // bind this
             if (getWindowsVersion() >= WindowsVersion::Windows11)
             {
-                // Windows 11 +
+                // Keep WS_CAPTION from WS_OVERLAPPEDWINDOW for themed frame
+                // painting. Removing it can let WM_NCPAINT draw a classic strip
+                // over the client when a window moves back on screen.
+                // WM_NCCALCSIZE below removes only the caption height.
                 MARGINS margins = { 0,0,0,0 };
                 DwmExtendFrameIntoClientArea(hwnd_, &margins);
             }
@@ -66,6 +71,43 @@ public:
     {
         ShowWindow(hwnd_, SW_SHOWNORMAL);
         UpdateWindow(hwnd_);
+    }
+
+    // Run after the first paint, before any client repaint can hide a frame overwrite.
+    int checkFrameRepaint() const
+    {
+        RECT client = {};
+        if (getWindowsVersion() < WindowsVersion::Windows11 ||
+            !GetClientRect(hwnd_, &client) || client.right < 32 || client.bottom < 7)
+            return 2;
+
+        // Sample below the outer edge and away from the rounded corners.
+        const int x = client.right / 2;
+        const COLORREF marker = RGB(27, 30, 36);
+        auto checkPixels = [&](bool initialize) {
+            HDC dc = GetDC(hwnd_);
+            if (!dc)
+                return 2;
+            int result = 0;
+            for (int y : { 1, 3, 6 })
+            {
+                if (initialize)
+                    SetPixel(dc, x, y, marker);
+                const COLORREF pixel = GetPixel(dc, x, y);
+                if (pixel != marker)
+                {
+                    result = (initialize || pixel == CLR_INVALID) ? 2 : 1;
+                    break;
+                }
+            }
+            ReleaseDC(hwnd_, dc);
+            return result;
+        };
+
+        if (checkPixels(true) != 0)
+            return 2;
+        SendMessage(hwnd_, WM_NCPAINT, 1, 0); // Repaint the entire frame.
+        return checkPixels(false);
     }
 
     void update()
@@ -322,8 +364,11 @@ int WINAPI wWinMain(HINSTANCE hInstance,
 {
     ModernWindow::registerWindowClass(hInstance);
     ModernWindow window;
-    window.create(hInstance, L"ModernWindow DEMO");
+    if (!window.create(hInstance, L"ModernWindow DEMO"))
+        return 2;
     window.show();
+    if (__argc == 2 && wcscmp(__wargv[1], L"--check-frame") == 0)
+        return window.checkFrameRepaint();
 
     MSG msg;
     while (GetMessage(&msg, nullptr, 0, 0))
